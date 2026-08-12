@@ -1,0 +1,269 @@
+/**
+ * pi-ops — a mini dev-ops extension for pi.
+ *
+ * Watches/processes GitHub issues: for each eligible open issue it creates a
+ * branched worktree, spawns an isolated pi worker to fix it (and add a test),
+ * verifies with the project's test runner, merges back into the default branch,
+ * cleans up the worktree, and reports back to GitHub and the user.
+ *
+ * Commands:
+ *   /pi-ops check              - process eligible open issues, one by one
+ *   /pi-ops run <number>       - run the full pipeline on a specific issue
+ *   /pi-ops status             - show current branch / worktree state
+ *
+ * The same pipeline is exposed programmatically so a cron/systemd timer or a
+ * GitHub webhook can drive it headlessly (see README).
+ */
+
+import * as path from "node:path";
+import * as url from "node:url";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import {
+  assignIssue,
+  createPr,
+  createWorktree,
+  currentBranch,
+  getGhUser,
+  getIssue,
+  gitRoot,
+  listOpenIssues,
+  makeRef,
+  pushBranch,
+  spawnWorker,
+  teardownWorktree,
+  type GhIssue,
+  type WorktreeRef,
+} from "./run.ts";
+
+const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
+
+/** The issue must be open, unassigned, and not labelled to skip. */
+const PIOPS_LABEL = "piops";
+
+/**
+ * An issue is eligible only when a maintainer explicitly opts in by adding the
+ * `piops` label. It must also be open and unassigned (assigning it to a person
+ * means a human is on it, and it prevents re-picking issues between runs).
+ */
+export function isEligible(issue: GhIssue): boolean {
+  // gh returns state in mixed/upper case ("OPEN", "Open") — normalize.
+  if (String(issue.state).toLowerCase() !== "open") return false;
+  if ((issue.assignees?.length ?? 0) > 0) return false;
+  if (!issue.labels?.some((l) => l.name.toLowerCase() === PIOPS_LABEL)) return false;
+  return true;
+}
+
+function loadWorkerPrompt(): string {
+  // Read fresh each time so editing the agent while pi is open takes effect.
+  const fs = require("node:fs") as typeof import("node:fs");
+  return fs.readFileSync(path.join(__dirname, "agents", "worker.md"), "utf-8");
+}
+
+export interface PipelineResult {
+  issue: number;
+  // ready = branch pushed + PR opened, awaiting human review/merge.
+  status: "ready" | "failed" | "skipped" | "error";
+  detail: string;
+  prUrl?: string;
+  prNumber?: number;
+}
+
+export interface PipelineOptions {
+  cwd: string;
+  mainBranch?: string;
+  onProgress?: (text: string) => void;
+}
+
+/**
+ * The full dev-ops pipeline for a single issue. Returns a PipelineResult and
+ * does NOT throw on business failures (merge conflicts, worker errors) — those
+ * are surfaced as status "failed"/"error" so the caller can report gracefully.
+ */
+export async function runPipeline(issue: GhIssue, opts: PipelineOptions): Promise<PipelineResult> {
+  const emit = opts.onProgress ?? (() => {});
+  let repoRoot: string;
+  try {
+    repoRoot = await gitRoot(opts.cwd);
+  } catch (e) {
+    return { issue: issue.number, status: "error", detail: String(e) };
+  }
+  const main = opts.mainBranch ?? "main";
+  const ref: WorktreeRef = makeRef(issue.number, issue.title);
+
+  emit(`#${issue.number}: creating worktree (${ref.branch})…`);
+  let created = false;
+  try {
+    await createWorktree(repoRoot, ref, main);
+    created = true;
+  } catch (e) {
+    return { issue: issue.number, status: "error", detail: `worktree: ${e}` };
+  }
+
+  const task = [
+    `Solve GitHub issue #${issue.number}: ${issue.title}`,
+    ``,
+    issue.body?.trim() ?? "(no description)",
+    ``,
+    `Requirements:`,
+    `- Locate the relevant code and understand the issue.`,
+    `- Implement a fix.`,
+    `- Add a regression test that fails on the old behaviour and passes on the fixed one.`,
+    `- Run the project's tests until they pass.`,
+    `- Do NOT commit, push, or merge — the orchestrator handles git.`,
+    `- Report a concise summary when done.`,
+  ].join("\n");
+
+  emit(`#${issue.number}: spawning worker agent…`);
+  const systemPrompt = loadWorkerPrompt();
+  const worker = await spawnWorker({
+    cwd: ref.worktreePath,
+    systemPrompt,
+    task,
+    onProgress: (t) => emit(`#${issue.number}: ${t.split("\n")[0]}`),
+  });
+
+  if (worker.code !== 0) {
+    // Leave the worktree in place for manual debugging, don't push/PR.
+    return {
+      issue: issue.number,
+      status: "failed",
+      detail: `worker exited ${worker.code}: ${worker.stderr.trim() || worker.output}`,
+    };
+  }
+
+  emit(`#${issue.number}: pushing ${ref.branch}…`);
+  try {
+    await pushBranch(ref.worktreePath, ref.branch);
+  } catch (e) {
+    return { issue: issue.number, status: "failed", detail: `push: ${e}` };
+  }
+
+  emit(`#${issue.number}: opening pull request…`);
+  const title = `${issue.title} (fixes #${issue.number})`;
+  const body = [
+    `Fixes #${issue.number}`,
+    ``,
+    `_Generated by pi-ops — review before merging._`,
+    ``,
+    worker.output.trim(),
+  ].join("\n");
+
+  let pr: { url: string; number: number };
+  try {
+    pr = await createPr(opts.cwd, {
+      base: main,
+      head: ref.branch,
+      title,
+      body,
+    });
+  } catch (e) {
+    return { issue: issue.number, status: "failed", detail: `pr create: ${e}` };
+  }
+
+  // Branch is safe on the remote now; drop the local worktree. Do NOT merge and
+  // do NOT close the issue — "Fixes #n" auto-closes on merge, and merging is
+  // deliberately a human decision (pause-for-review workflow).
+  await teardownWorktree(repoRoot, ref);
+
+  emit(`#${issue.number}: PR ${pr.url} ready for review`);
+  return {
+    issue: issue.number,
+    status: "ready",
+    detail: pr.url,
+    prUrl: pr.url,
+    prNumber: pr.number,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Extension registration
+// ---------------------------------------------------------------------------
+
+export default function (pi: ExtensionAPI) {
+  const notifyResult = (ctx: ExtensionCommandContext, result: PipelineResult) => {
+    ctx.ui?.setStatus("pi-ops", undefined);
+    const ok = result.status === "ready";
+    ctx.ui?.notify(
+      `#${result.issue}: ${result.status}`,
+      ok ? "info" : "error",
+    );
+    ctx.ui?.notify(
+      ok ? `PR ready for review → ${result.prUrl}` : result.detail,
+      ok ? "info" : "error",
+    );
+  };
+
+  pi.registerCommand("pi-ops", {
+    description:
+      "mini dev-ops: check [process open issues] | run <number> | status",
+    handler: async (args, ctx) => {
+      const [sub, rest] = (args ?? "").trim().split(/\s+/, 2);
+      const emit = (t: string) => ctx.ui?.setStatus("pi-ops", t);
+
+      try {
+        if (sub === "status") {
+          const repoRoot = await gitRoot(ctx.cwd);
+          const output = await import("./run.ts").then((m) => m.run("git", ["worktree", "list"], repoRoot));
+          ctx.ui?.notify(output.stdout.trim(), "info");
+          ctx.ui?.setStatus("pi-ops", undefined);
+          return;
+        }
+
+        if (sub === "run" && rest) {
+          const issue = await getIssue(ctx.cwd, Number(rest));
+          const result = await runPipeline(issue, {
+            cwd: ctx.cwd,
+            onProgress: emit,
+          });
+          notifyResult(ctx, result);
+          return;
+        }
+
+        if (sub === "check" || sub === undefined) {
+          const user = await getGhUser(ctx.cwd);
+          const issues = (await listOpenIssues(ctx.cwd)).filter(isEligible);
+          if (issues.length === 0) {
+            ctx.ui?.notify(
+              "No eligible open issues. To opt in, add the `piops` label to an open, unassigned issue.",
+              "info",
+            );
+            return;
+          }
+
+          const skip = ctx.ui
+            ? !(await ctx.ui.confirm(
+                `Open a PR for ${issues.length} issue(s)?`,
+                issues.map((i) => `#${i.number} ${i.title}`).join("\n"),
+              ))
+            : false;
+          if (skip) {
+            ctx.ui?.setStatus("pi-ops", undefined);
+            return;
+          }
+
+          for (const issue of issues) {
+            try {
+              // Assign first: dedupes + documents who's working it.
+              await assignIssue(ctx.cwd, issue.number, user);
+              const result = await runPipeline(issue, {
+                cwd: ctx.cwd,
+                onProgress: emit,
+              });
+              notifyResult(ctx, result);
+            } catch (e) {
+              ctx.ui?.notify(`#${issue.number}: error ${e}`, "error");
+            }
+          }
+          ctx.ui?.setStatus("pi-ops", undefined);
+          ctx.ui?.notify("pi-ops check complete.", "info");
+          return;
+        }
+
+        ctx.ui?.notify("Usage: /pi-ops check | run <number> | status", "info");
+      } catch (e) {
+        ctx.ui?.notify(`pi-ops: ${e}`, "error");
+        ctx.ui?.setStatus("pi-ops", undefined);
+      }
+    },
+  });
+}
